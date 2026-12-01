@@ -124,6 +124,28 @@ buildMoves();
 const TS=pairPrune(2187,495,TM,SM,18),FS=pairPrune(2048,495,FM,SM,18),TF=pairPrune(2187,2048,TM,FM,18);
 const CS=pairPrune(40320,24,C2,S2,10),ES=pairPrune(40320,24,E2,S2,10);
 const CE=pairPrune(40320,70,C2,makeCombMove('ep'),10),ECp=pairPrune(40320,70,E2,makeCombMove('cp'),10);
+// Adjacent distances differ by at most one. For each phase-one database
+// state, cache moves that decrease its distance, and moves that do not
+// increase it. A whole node's children can then be pruned with bitwise ANDs.
+function moveMasks(d:Uint8Array,nb:number,am:Uint16Array,bm:Uint16Array){
+  const down=new Uint32Array(d.length),level=new Uint32Array(d.length);
+  for(let a=0;a<am.length/18;a++)for(let b=0;b<nb;b++){
+    const i=a*nb+b,h=d[i],aa=a*18,bb=b*18;let lo=0,le=0;
+    for(let m=0;m<18;m++){
+      const next=d[am[aa+m]*nb+bm[bb+m]];
+      if(next<h)lo|=1<<m;
+      if(next<=h)le|=1<<m;
+    }
+    down[i]=lo;level[i]=le;
+  }
+  return {down,level};
+}
+const TSm=moveMasks(TS,495,TM,SM),FSm=moveMasks(FS,495,FM,SM),TFm=moveMasks(TF,2048,TM,FM);
+// Express the second twist/flip frame's masks in the original move order.
+function unrotateMask(x:number):number{
+  return (x&0xe07)|((x>>>12)&0x38)|((x<<3)&0x1c0)|((x<<6)&0x7000)|((x<<3)&0x38000);
+}
+const TFrm={down:TFm.down.map(unrotateMask),level:TFm.level.map(unrotateMask)};
 // Minimum phase-two corner distance, relaxed by zero to three arbitrary turns.
 // These bounds reject branches before replaying their full edge permutation.
 const cornerTail:Uint8Array[]=[new Uint8Array(40320).fill(255)];
@@ -135,8 +157,12 @@ for(let left=1;left<=3;left++){
 }
 const allowed:number[][]=Array.from({length:7},(_,prev)=>Array.from({length:18},(_,i)=>i).filter(m=>{const f=(m/3)|0;return f!==prev&&!(prev>=3&&f===prev-3);}));
 const allowed2:number[][]=Array.from({length:7},(_,prev)=>p2moves.map((_,i)=>i).filter(k=>allowed[prev].includes(p2moves[k])));
+// A final phase-one turn must enter the subgroup from outside it.
+const allowedBits=allowed.map(a=>a.reduce((bits,m)=>bits|(1<<m),0));
+const phase2Bits=p2moves.reduce((bits,m)=>bits|(1<<m),0);
 let totalNodes=0;
-const NODE_LIMIT=80000000;
+// V4b: leave execution margin using a fixed budget, shared by all cubes.
+const NODE_LIMIT=85000000;
 function compose(a:Cube,b:Cube):Cube{return {cp:b.cp.map(x=>a.cp[x]),co:b.cp.map((x,i)=>(a.co[x]+b.co[i])%3),ep:b.ep.map(x=>a.ep[x]),eo:b.ep.map((x,i)=>(a.eo[x]+b.eo[i])&1)};}
 function simplify(a:number[]):number[]{
   const r:number[]=[];
@@ -155,7 +181,7 @@ function makeSolver(original:Cube){
   for(let r=0;r<3;r++){variants.push({cube:normal,rotation:r,inverse:false},{cube:inv,rotation:r,inverse:true});normal=rotate(normal);inv=rotate(inv);}
 
   function search(vi:number,pre:number[],requested:number){
-    if(best.length<=17||totalNodes>=NODE_LIMIT)return;
+    if(best.length<=16||totalNodes>=NODE_LIMIT)return;
     const budget=Math.min(requested,NODE_LIMIT-totalNodes),allowance=pre.length>1&&Math.abs(((pre[0]/3)|0)-((pre[1]/3)|0))===3?2:pre.length?1:0;
     const v=variants[vi];let p=solved();for(const m of pre)p=apply(p,m);
     const root=compose(p,v.cube),path:number[]=[],path2:number[]=[];
@@ -166,12 +192,15 @@ function makeSolver(original:Cube){
     function h2(c:number,e:number,s:number):number{return Math.max(CS[c*24+s],ES[e*24+s],CE[c*70+permComb[e]],ECp[e*70+permComb[c]]);}
     function dfs2(c:number,e:number,s:number,left:number,prev:number,depth:number):boolean{
       if(!tick())return false;
-      const h=h2(c,e,s);if(h>left)return false;
+      // The caller already checked this state's bound before recursing.
       if(left===0)return c===0&&e===0&&s===0;
       const ca=c*10,ea=e*10,sa=s*10;
       for(const k of allowed2[prev]){
-        const cc=C2[ca+k],ee=E2[ea+k],ss=S2[sa+k];
-        if(h2(cc,ee,ss)>=left)continue;
+        const cc=C2[ca+k],ss=S2[sa+k];
+        if(CS[cc*24+ss]>=left)continue;
+        const ee=E2[ea+k];
+        if(ES[ee*24+ss]>=left||
+           CE[cc*70+permComb[ee]]>=left||ECp[ee*70+permComb[cc]]>=left)continue;
         path2[depth]=p2moves[k];
         if(dfs2(cc,ee,ss,left-1,(p2moves[k]/3)|0,depth+1))return true;
         if(aborted)return false;
@@ -200,22 +229,33 @@ function makeSolver(original:Cube){
     }
     function dfs1(t:number,f:number,s:number,c:number,left:number,prev:number,depth:number):void{
       if(!tick())return;
-      if(best.length<=17)return;
+      if(best.length<=16)return;
       if(left<=3&&cornerTail[left][c]>best.length-depth-left-1-pre.length+allowance)return;
       if(left===0){if(t===0&&f===0&&s===0)finish(c,depth,prev);return;}
+      let bits=allowedBits[prev];
+      if(left===1&&depth>0)bits&=~phase2Bits;
+      const ti=t*495+s,th=TS[ti];
+      if(left<=th+1)bits&=left===th?TSm.down[ti]:TSm.level[ti];
+      if(!bits)return;
+      const fi=f*495+s,fh=FS[fi];
+      if(left<=fh+1)bits&=left===fh?FSm.down[fi]:FSm.level[fi];
+      if(!bits)return;
+      const oi=t*2048+f,oh=TF[oi];
+      if(left<=oh+1)bits&=left===oh?TFm.down[oi]:TFm.level[oi];
+      if(!bits)return;
+      const ri=twistRot[t]*2048+(flipRot[f]^sliceRot[s]),rh=TF[ri];
+      if(left<=rh+1)bits&=left===rh?TFrm.down[ri]:TFrm.level[ri];
       const ta=t*18,fa=f*18,sa=s*18,ca=c*18;
-      for(const m of allowed[prev]){
-        if(left===1&&p2moves.includes(m)&&depth>0)continue;
-        const tt=TM[ta+m],ff=FM[fa+m],ss=SM[sa+m];
-        if(TS[tt*495+ss]>=left||FS[ff*495+ss]>=left||TF[tt*2048+ff]>=left||TF[twistRot[tt]*2048+(flipRot[ff]^sliceRot[ss])]>=left)continue;
-        const cc=CM[ca+m];
+      while(bits){
+        const bit=bits&-bits,m=31-Math.clz32(bit);bits^=bit;
+        const tt=TM[ta+m],ff=FM[fa+m],ss=SM[sa+m],cc=CM[ca+m];
         path[depth]=m;
         dfs1(tt,ff,ss,cc,left-1,(m/3)|0,depth+1);
-        if(aborted||best.length<=17)return;
+        if(aborted||best.length<=16)return;
       }
     }
     const low=Math.max(TS[t0*495+s0],FS[f0*495+s0],TF[t0*2048+f0],TF[twistRot[t0]*2048+(flipRot[f0]^sliceRot[s0])]);
-    for(let d=low;d<=13&&d<best.length;d++){dfs1(t0,f0,s0,c0,d,6,0);if(aborted||best.length<=17)break;}
+    for(let d=low;d<=13&&d<best.length;d++){dfs1(t0,f0,s0,c0,d,6,0);if(aborted||best.length<=16)break;}
     totalNodes+=nodes;
   }
   function result():number[]{
@@ -224,7 +264,12 @@ function makeSolver(original:Cube){
     if(facelets(check)!==faces.split('').map(f=>f.repeat(9)).join(''))throw Error('Solution replay failed');
     return best;
   }
-  return {search,result,length:()=>best.length};
+  function bound(vi:number,pre:number[]):number{
+    let p=solved();for(const m of pre)p=apply(p,m);
+    const root=compose(p,variants[vi].cube),t=twist(root),f=flip(root),s=slice(root);
+    return Math.max(TS[t*495+s],FS[f*495+s],TF[t*2048+f],TF[twistRot[t]*2048+(flipRot[f]^sliceRot[s])]);
+  }
+  return {search,result,length:()=>best.length,bound};
 }
 const input=process.env.MAKEFUN_INPUT_DIR||'/input',output=process.env.MAKEFUN_OUTPUT_DIR||'/output';
 const jobs:{id:string;solver:ReturnType<typeof makeSolver>}[]=[];
@@ -257,6 +302,19 @@ for(let level=1;level<=3;level++)for(const pre of prefixLevels[level]){
     if(level===3&&solver.length()<=18)continue;
     for(let vi=0;vi<6&&solver.length()>17;vi++)solver.search(vi,pre,[0,40000,20000,1200][level]);
   }
+}
+// V4: searches that find 17 continue toward 16 within their current node
+// allocation. The outer schedule still moves on once that allocation ends.
+// Rank previously skipped three-move prefixes by their phase-one lower
+// bound, visiting nearby subgroup approaches first in each reference frame.
+const extraTasks=jobs.map(({solver})=>{
+  const tasks:{vi:number;pre:number[];h:number;order:number}[]=[];
+  if(solver.length()>17)for(const pre of prefixLevels[3])for(let vi=0;vi<6;vi++)tasks.push({vi,pre,h:solver.bound(vi,pre),order:tasks.length});
+  return tasks.sort((a,b)=>a.h-b.h||a.order-b.order);
+});
+// First cover promising roots broadly; deepen only cubes still above target.
+for(const budget of [2000,10000])for(let k=0;k<Math.max(...extraTasks.map(a=>a.length));k++)for(let j=0;j<jobs.length;j++){
+  const task=extraTasks[j][k];if(task&&jobs[j].solver.length()>17)jobs[j].solver.search(task.vi,task.pre,budget);
 }
 for(const {id,solver} of jobs){
   const ans=solver.result(),line=ans.map(m=>faces[(m/3)|0]+['','2',"'"][m%3]).join(' ')+'\n';
